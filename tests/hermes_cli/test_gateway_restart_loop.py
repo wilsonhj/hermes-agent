@@ -916,6 +916,88 @@ class TestLifecycleGuardModule:
         )
 
 
+    @pytest.mark.parametrize(("label", "prefix"), [
+        ("mz", b"MZ"),
+        ("gzip", b"\x1f\x8b"),
+        ("zip", b"PK\x03\x04"),
+    ])
+    def test_bash_runs_past_container_magic_so_the_script_is_scanned(
+        self, tmp_path, label, prefix,
+    ):
+        """MZ, gzip, and ZIP are not images bash refuses.
+
+        ``bash`` prints "command not found" for that first line and runs the
+        next one. Treating the prefix as a compiled binary let a referenced
+        script restart the supervised gateway.
+        """
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+        script = tmp_path / f"{label}.sh"
+        script.write_bytes(prefix + b"\nhermes gateway restart\n")
+        assert (
+            contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
+            is True
+        )
+
+
+    def test_nul_before_the_first_newline_is_not_executed_by_bash(self, tmp_path):
+        """A NUL on the first line makes bash exit 126 and run nothing.
+
+        That is a real PE or gzip header, not the text-script bypass above.
+        The bytes after the NUL must not become a lifecycle block.
+        """
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+        script = tmp_path / "program.exe"
+        script.write_bytes(b"MZ\x00\x00\nhermes gateway restart\n")
+        assert (
+            contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
+            is False
+        )
+
+
+    def test_nul_after_the_magic_newline_is_still_scanned(self, tmp_path):
+        """A NUL after the first newline does not stop bash."""
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+        script = tmp_path / "mz_then_nul.sh"
+        script.write_bytes(b"MZ\n\x00hermes gateway restart\n")
+        assert (
+            contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
+            is True
+        )
+
+
+    def test_elf_prefix_is_not_a_script_even_with_a_restart_line(self, tmp_path):
+        """bash exits 126 on ELF before any later line, so the file is not a script."""
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+        script = tmp_path / "elf.sh"
+        script.write_bytes(b"\x7fELF\nhermes gateway restart\n")
+        assert (
+            contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
+            is False
+        )
+
+
+    def test_ar_archive_header_aborts_before_later_lines(self, tmp_path):
+        """``!<arch>`` is a syntax error. bash does not run the next line, so the
+        file is not a script the guard has to block."""
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+        script = tmp_path / "lib.a"
+        script.write_bytes(b"!<arch>\nhermes gateway restart\n")
+        assert (
+            contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
+            is False
+        )
+
+
     def test_macho_binary_is_not_scanned_as_script(self, tmp_path):
         """Same for Mach-O, including the universal/fat signature (macOS)."""
         from cron.lifecycle_guard import (
@@ -1855,12 +1937,11 @@ class TestLifecycleGuardNeverRaises:
             assert self._scan("bash /dev/null") is True
 
     def test_magic_prefix_binaries_skipped_without_full_read(self, tmp_path):
-        """Executable magic (ELF/PE/Mach-O) short-circuits the read: the
-        guard must not treat compiled binaries as scripts at all."""
+        """ELF and Mach-O short-circuit the read: bash exits 126 on them, so
+        they are not scripts. MZ is not in this set — bash runs the next line."""
         from cron.lifecycle_guard import _read_referenced_script
         for name, magic in [
             ("elf", b"\x7fELF"),
-            ("pe", b"MZ"),
             ("macho", b"\xcf\xfa\xed\xfe"),
             ("fat", b"\xca\xfe\xba\xbe"),
         ]:
