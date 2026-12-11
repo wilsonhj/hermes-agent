@@ -487,3 +487,23 @@ def test_ledger_reads_wait_ten_seconds_for_the_lock(backend, scope_a, monkeypatc
     writes, reads = _record_patience(monkeypatch)
     LEDGER_READS[verb](coord)
     assert (writes, reads) == ([], [10.0])
+
+
+# ── undecodable JSON columns ──────────────────────────────────────────────────
+
+def test_replay_drops_an_undecodable_completion_and_still_offers_the_rest(backend, scope_a):
+    """One corrupt ``event_json`` must not abort the startup replay of every other completion."""
+    coord = _ready(backend, scope_a, [row("good"), row("corrupt", event_json="{not json")])
+    offered = coord.take_replayable_completions()
+    assert [item.delegation_id for item in offered] == ["good"]
+    assert coord.get_delegation(delegation_id="corrupt").delivery_state.value == "dropped"
+    # The drop committed: the next boot's replay offers the intact completion again and skips the corrupt one.
+    assert [item.delegation_id for item in coord.take_replayable_completions()] == ["good"]
+
+
+def test_reads_treat_undecodable_task_and_result_columns_as_absent(backend, scope_a):
+    coord = _ready(backend, scope_a, [row("corrupt", state="running", completed_at=None, task_json="{",
+                                          result_json="[")])
+    assert coord.get_delegation(delegation_id="corrupt").result is None
+    [inflight] = coord.list_inflight_delegations()
+    assert (inflight.task, inflight.result) == ({}, None)
