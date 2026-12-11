@@ -97,18 +97,29 @@ def _replay_pending(conn, rows, now: float) -> tuple[PendingCompletion, ...]:
     for delegation_id, payload, completed_at, dispatched_at in rows:
         age_basis = completed_at or dispatched_at
         if age_basis and (now - age_basis) > DELEGATION_REPLAY_MAX_AGE_SECONDS:
-            conn.execute("""UPDATE async_delegations SET delivery_state='dropped',
-                          delivery_claim=NULL, delivery_claimed_at=NULL,
-                          updated_at=?
-                   WHERE delegation_id=? AND delivery_state='pending'""", (now, delegation_id))
+            _drop_pending(conn, delegation_id, now)
             _delegation_logger.warning("Async delegation %s: pending completion is %.1fh old "
                                        "(cap %.1fh); terminally dropping the replay (result remains queryable).",
                                        delegation_id, (now - age_basis) / 3600.0,
                                        DELEGATION_REPLAY_MAX_AGE_SECONDS / 3600.0)
             continue
-        offered.append(PendingCompletion(delegation_id=DelegationId(delegation_id), event=json.loads(payload),
+        event = _json_column(payload, None)
+        if event is None:
+            # Raising here would roll back every other replay and age drop, and fail again on each boot.
+            _drop_pending(conn, delegation_id, now)
+            _delegation_logger.warning("Async delegation %s: stored completion event is undecodable; "
+                                       "terminally dropping the replay.", delegation_id)
+            continue
+        offered.append(PendingCompletion(delegation_id=DelegationId(delegation_id), event=event,
                                          completed_at=completed_at, dispatched_at=dispatched_at))
     return tuple(offered)
+
+
+def _drop_pending(conn, delegation_id: str, now: float) -> None:
+    conn.execute("""UPDATE async_delegations SET delivery_state='dropped',
+                  delivery_claim=NULL, delivery_claimed_at=NULL,
+                  updated_at=?
+           WHERE delegation_id=? AND delivery_state='pending'""", (now, delegation_id))
 
 
 def _past_replay_age(now: float, completed_at: Optional[float], dispatched_at: Optional[float]) -> bool:
@@ -123,6 +134,15 @@ def _json_object(raw: Optional[str]) -> dict[str, Any]:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+# A JSON column decoded, or ``default`` when empty or undecodable: one corrupt row reads as absent instead of
+# failing every read that lists it.
+def _json_column(raw: Optional[str], default: Any) -> Any:
+    try:
+        return json.loads(raw) if raw else default
+    except ValueError:
+        return default
 
 
 def _exhausted_warning(delegation_id: str) -> None:
@@ -527,7 +547,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                                (delegation_id,)).fetchone()
             if row is None:
                 return
-            partial = json.loads(row[0] or "{}") or {}
+            partial = _json_column(row[0], None) or {}
             results = [r for r in partial.get("results") or [] if r.get("task_index") != entry.get("task_index")]
             results.append(dict(entry))
             conn.execute("UPDATE async_delegations SET result_json=?, updated_at=? WHERE delegation_id=? AND state='running'",
@@ -715,7 +735,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             row = self._ledger_read(_read)
         return None if row is None else DelegationRecord(
             delegation_id=delegation_id, origin_session=row[0], state=row[1], dispatched_at=row[2],
-            completed_at=row[3], result=json.loads(row[4]) if row[4] else None,
+            completed_at=row[3], result=_json_column(row[4], None),
             delivery_state=DeliveryState(row[5]), delivery_attempts=row[6], origin_session_id=row[7] or "")
 
     # A session's delegations finished inside the failure window, newest first; the caller expands failed
@@ -754,8 +774,8 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         return tuple(InflightDelegation(
             delegation_id=DelegationId(delegation_id), origin_session=session_key, origin_ui_session_id=origin_ui,
             parent_session_id=parent_id, dispatched_at=dispatched_at, owner_pid=pid, owner_started_at=started,
-            task=json.loads(task_json or "{}"), origin_session_id=origin_sid or "",
-            result=json.loads(result_json) if result_json else None, state=last_state, updated_at=updated_at)
+            task=_json_column(task_json, {}), origin_session_id=origin_sid or "",
+            result=_json_column(result_json, None), state=last_state, updated_at=updated_at)
             for (delegation_id, session_key, origin_ui, parent_id, dispatched_at, pid, started, task_json, origin_sid,
                  result_json, last_state, updated_at) in rows)
 
@@ -811,14 +831,16 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                 (now - DELEGATION_ORPHAN_STALE_SECONDS, now - DELEGATION_CLAIM_STALE_SECONDS)).fetchall()
         with translated():
             rows = self._ledger_read(_read)
+        # An undecodable event is left out, as the sweep drops it.
         return tuple(
-            PendingCompletion(delegation_id=DelegationId(delegation_id), event=json.loads(payload),
+            PendingCompletion(delegation_id=DelegationId(delegation_id), event=event,
                               completed_at=completed_at, dispatched_at=dispatched_at)
             for delegation_id, payload, completed_at, dispatched_at, pid, started, attempts in rows
             if (delegation_id in lost_ids or (delegation_id not in exclude_ids
                                               and RecordedOwner(pid=pid, started_at=started) in dead_owners))
             and (attempts or 0) < DELEGATION_MAX_DELIVERY_ATTEMPTS
-            and not _past_replay_age(now, completed_at, dispatched_at))
+            and not _past_replay_age(now, completed_at, dispatched_at)
+            and (event := _json_column(payload, None)) is not None)
 
     # The completion ``reopen_admitted_completion`` returns, read before the reopen commits.
     def get_admitted_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:
@@ -832,7 +854,10 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         if (row is None or row[3] >= DELEGATION_MAX_DELIVERY_ATTEMPTS
                 or _past_replay_age(time.time(), row[1], row[2])):
             return None
-        return PendingCompletion(delegation_id=delegation_id, event=json.loads(row[0]), completed_at=row[1],
+        event = _json_column(row[0], None)  # undecodable: the reopen drops it and offers nothing
+        if event is None:
+            return None
+        return PendingCompletion(delegation_id=delegation_id, event=event, completed_at=row[1],
                                  dispatched_at=row[2])
 
 
