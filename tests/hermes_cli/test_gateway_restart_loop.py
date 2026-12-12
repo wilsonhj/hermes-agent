@@ -971,13 +971,48 @@ class TestLifecycleGuardModule:
         )
 
 
-    def test_elf_prefix_is_not_a_script_even_with_a_restart_line(self, tmp_path):
-        """bash exits 126 on ELF before any later line, so the file is not a script."""
+    @pytest.mark.parametrize(("label", "magic"), [
+        ("elf", b"\x7fELF"),
+        ("macho32", b"\xfe\xed\xfa\xce"),
+        ("macho64", b"\xfe\xed\xfa\xcf"),
+        ("macho32_swapped", b"\xce\xfa\xed\xfe"),
+        ("macho64_swapped", b"\xcf\xfa\xed\xfe"),
+        ("macho_fat", b"\xca\xfe\xba\xbe"),
+    ])
+    def test_bash_runs_past_elf_and_macho_magic_so_the_script_is_scanned(
+        self, tmp_path, label, magic,
+    ):
+        """ELF and Mach-O magic followed by a newline is a text script to bash.
+
+        Verified on /bin/bash 3.2.57: ``printf '\\x7fELF\\necho RAN\\n'`` prints
+        "ELF: command not found", then runs the next line and exits 0. Only a NUL
+        before the first newline makes bash exit 126.
+        """
         from cron.lifecycle_guard import (
             contains_gateway_lifecycle_command_or_referenced_script,
         )
-        script = tmp_path / "elf.sh"
-        script.write_bytes(b"\x7fELF\nhermes gateway restart\n")
+        script = tmp_path / f"{label}.sh"
+        script.write_bytes(magic + b"\nhermes gateway restart\n")
+        assert (
+            contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
+            is True
+        )
+
+
+    @pytest.mark.parametrize(("label", "magic"), [
+        ("elf", b"\x7fELF"),
+        ("macho64_swapped", b"\xcf\xfa\xed\xfe"),
+        ("macho_fat", b"\xca\xfe\xba\xbe"),
+    ])
+    def test_elf_and_macho_with_nul_before_first_newline_are_not_scripts(
+        self, tmp_path, label, magic,
+    ):
+        """A real ELF/Mach-O header has a NUL on its first line: bash exits 126."""
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+        script = tmp_path / f"{label}.bin"
+        script.write_bytes(magic + b"\x02\x01\x00\x00\nhermes gateway restart\n")
         assert (
             contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
             is False
@@ -1937,8 +1972,8 @@ class TestLifecycleGuardNeverRaises:
             assert self._scan("bash /dev/null") is True
 
     def test_magic_prefix_binaries_skipped_without_full_read(self, tmp_path):
-        """ELF and Mach-O short-circuit the read: bash exits 126 on them, so
-        they are not scripts. MZ is not in this set — bash runs the next line."""
+        """ELF and Mach-O headers carry a NUL before the first newline, so bash
+        exits 126 on them and the read short-circuits."""
         from cron.lifecycle_guard import _read_referenced_script
         for name, magic in [
             ("elf", b"\x7fELF"),
@@ -1946,8 +1981,8 @@ class TestLifecycleGuardNeverRaises:
             ("fat", b"\xca\xfe\xba\xbe"),
         ]:
             path = tmp_path / name
-            # No NUL after the magic — proves the magic check itself fires.
-            path.write_bytes(magic + b"ABCDEF" * 10)
+            # NUL on the first line (no newline yet) — what bash refuses.
+            path.write_bytes(magic + b"\x00" + b"ABCDEF" * 10)
             text, unsafe = _read_referenced_script(path)
             assert text is None, name
             assert unsafe is False, name

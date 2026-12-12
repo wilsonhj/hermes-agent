@@ -356,9 +356,10 @@ _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # Bound the walk: a pathological token run must not spin here.
 _MAX_PREFIX_PEELS = 8
 
-# Signatures bash refuses with "cannot execute binary file" (exit 126) even when a
-# newline follows them. MZ, gzip, and ZIP are absent on purpose: bash runs the next
-# line of those files, so a referenced script carrying a gateway restart must be scanned.
+# Executable-image signatures. bash refuses a file with "cannot execute binary file" (exit 126)
+# only when a NUL byte comes before the first newline (check_binary_file). With a newline first,
+# bash prints "command not found" for line 1 and runs the next line, so these are NUL-gated
+# like _CONTAINER_MAGICS below. Verified on /bin/bash 3.2.57: `printf '\x7fELF\necho RAN\n'` runs.
 _BINARY_MAGICS = (
     b"\x7fELF",              # ELF — Linux/BSD executables and shared objects
     b"\xfe\xed\xfa\xce",     # Mach-O 32-bit
@@ -371,9 +372,10 @@ _BINARY_MAGICS = (
 # command on the same line. It is not exit 126, but bash does not run the payload, and
 # scanning it would fail-closed every static archive named as a command.
 _AR_ARCHIVE_MAGIC = b"!<arch>"
-# Container signatures bash still executes when a newline comes before any NUL.
+# Container signatures, same rule: bash still executes when a newline comes before any NUL.
 # A NUL on that first line is a real PE, gzip, or ZIP header (exit 126, nothing runs).
 _CONTAINER_MAGICS = (b"MZ", b"\x1f\x8b", b"PK\x03\x04")
+_NUL_GATED_MAGICS = _BINARY_MAGICS + _CONTAINER_MAGICS
 
 
 # --- profile identity -------------------------------------------------------------------------
@@ -1282,27 +1284,20 @@ def _walk_candidates(command: str, walk_command: str, cwd: Optional[str], execut
 
 # --- referenced-script reading ----------------------------------------------------------------
 
-def _has_binary_magic(data: bytes) -> bool:
-    """True when *data* starts with ELF or Mach-O. A shebang always wins."""
-    if data.startswith(b"#!"):
-        return False
-    return data.startswith(_BINARY_MAGICS)
-
-
 def _bash_refuses_script(data: bytes) -> bool:
     """True when bash will not run a command inside *data*.
 
-    ELF and Mach-O exit 126 before any later line. An ar-archive header is a syntax
-    error that aborts the file. MZ, gzip, and ZIP are scripts bash will run when a
-    newline comes before any NUL; a NUL on that first line is a real PE or compressed
-    header and bash exits 126. Any other NUL-leading file is left to the size check,
-    so an oversized blob still fails closed instead of being waved through.
+    An ar-archive header is a syntax error that aborts the file. ELF, Mach-O, MZ, gzip,
+    and ZIP are scripts bash will run when a newline comes before any NUL; a NUL on that
+    first line is a real binary header and bash exits 126. Any other NUL-leading file is
+    left to the size check, so an oversized blob still fails closed instead of being
+    waved through.
     """
     if data.startswith(b"#!"):
         return False
-    if _has_binary_magic(data) or data.startswith(_AR_ARCHIVE_MAGIC):
+    if data.startswith(_AR_ARCHIVE_MAGIC):
         return True
-    if not data.startswith(_CONTAINER_MAGICS):
+    if not data.startswith(_NUL_GATED_MAGICS):
         return False
     first_line, newline, _rest = data.partition(b"\n")
     return b"\x00" in (first_line if newline else data)
@@ -1363,7 +1358,7 @@ def _read_referenced_script_unlocked(
             # Directories are not scripts (`fpath=(~/.docker/completions …)` in ~/.zshrc must not
             # block `source ~/.zshrc`). Devices/sockets stay fail-closed.
             return None, not stat.S_ISDIR(metadata.st_mode)
-        # Sniff a small prefix first. bash refuses ELF, Mach-O, ar archives, and a PE,
+        # Sniff a small prefix first. bash refuses ar archives and an ELF, Mach-O, PE,
         # gzip, or ZIP header whose first line contains a NUL, so skip those without
         # decoding them into the recursion. The same signatures with a newline first are
         # scripts bash runs, and must fall through to the scan. A NUL after that newline
